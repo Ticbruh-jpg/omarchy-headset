@@ -87,9 +87,28 @@ find_node() { # sinks|sources  card-suffix
 
 move_streams_to_sink() {
   local sink=$1 id
+  if [[ "$sink" == bluez_output.* ]] && pactl list short sinks 2>/dev/null | awk '{print $2}' | grep -qx easyeffects_sink; then
+    sink=easyeffects_sink
+  fi
   pactl set-default-sink "$sink" || return 1
   for id in $(pactl list sink-inputs short 2>/dev/null | awk '{print $1}'); do
     pactl move-sink-input "$id" "$sink" 2>/dev/null || true
+  done
+}
+
+ee_route() { # sink  -- point EasyEffects' output at the given Bluetooth sink
+  local tgt=$1 port ch
+  pw-link -o 2>/dev/null | grep -q '^ee_soe_output_level:' || return 0
+  for port in $(pw-link -i 2>/dev/null | grep '^bluez_output[.]' | grep -v "^${tgt}:" | sort -u); do
+    for ch in FL FR; do pw-link -d "ee_soe_output_level:output_$ch" "$port" >/dev/null 2>&1; done
+  done
+  for port in $(pw-link -i 2>/dev/null | grep "^${tgt}:playback_" | sort -u); do
+    case "$port" in
+      *MONO) pw-link ee_soe_output_level:output_FL "$port" >/dev/null 2>&1
+             pw-link ee_soe_output_level:output_FR "$port" >/dev/null 2>&1 ;;
+      *_FL) pw-link ee_soe_output_level:output_FL "$port" >/dev/null 2>&1 ;;
+      *_FR) pw-link ee_soe_output_level:output_FR "$port" >/dev/null 2>&1 ;;
+    esac
   done
 }
 
@@ -103,12 +122,15 @@ set_bt_mode() { # mode card
   mac=${card#bluez_card.}
   case "$mode" in
     call)
-      pactl set-card-profile "$card" headset-head-unit 2>/dev/null \
+      pactl set-card-profile "$card" headset-head-unit-a2dp 2>/dev/null \
+        || pactl set-card-profile "$card" headset-head-unit 2>/dev/null \
         || pactl set-card-profile "$card" headset-head-unit-msbc 2>/dev/null \
         || pactl set-card-profile "$card" headset-head-unit-cvsd 2>/dev/null \
         || { feedback "󰋎" "Could not switch to call mode" critical; return 1; }
-      sink=$(find_node sinks "^bluez_output[.]$mac") && move_streams_to_sink "$sink"
-      src=$(find_node sources "^bluez_input[.]$mac") && pactl set-default-source "$src"
+      sink=$(find_node sinks "^bluez_output[.]${mac}[.]3$") \
+        || sink=$(find_node sinks "^bluez_output[.]$mac")
+      [[ -n "$sink" ]] && move_streams_to_sink "$sink" && ee_route "$sink"
+      src=$(find_node sources "^bluez_input[.]${mac//_/:}") && pactl set-default-source "$src"
       feedback "󰋎" "Call mode · headset mic"
       ;;
     duplex)
@@ -116,15 +138,15 @@ set_bt_mode() { # mode card
         || { feedback "󰋎" "LE Audio duplex not available — run le-audio setup" critical; return 1; }
       pactl set-card-profile "$card" bap-duplex \
         || { feedback "󰋎" "Could not switch to LE Audio" critical; return 1; }
-      sink=$(find_node sinks "^bluez_output[.]$mac") && move_streams_to_sink "$sink"
-      src=$(find_node sources "^bluez_input[.]$mac") && pactl set-default-source "$src"
+      sink=$(find_node sinks "^bluez_output[.]$mac") && move_streams_to_sink "$sink" && ee_route "$sink"
+      src=$(find_node sources "^bluez_input[.]${mac//_/:}") && pactl set-default-source "$src"
       feedback "󰋎" "LE Audio · stereo + mic"
       ;;
     music)
       target=$(best_a2dp "$card")
       pactl set-card-profile "$card" "$target" \
         || { feedback "󰋋" "A2DP unavailable — power-cycle the headset" critical; return 1; }
-      sink=$(find_node sinks "^bluez_output[.]$mac") && move_streams_to_sink "$sink"
+      sink=$(find_node sinks "^bluez_output[.]$mac") && move_streams_to_sink "$sink" && ee_route "$sink"
       mic=$(pactl list sources short 2>/dev/null | awk '$2 ~ /^alsa_input/ {print $2; exit}')
       [[ -n "$mic" ]] && pactl set-default-source "$mic"
       feedback "󰋋" "Hi-Fi · $(codec_label "$target")"
